@@ -15,7 +15,7 @@ InstallDir "$LOCALAPPDATA\Programs\Forge AI"
 InstallDirRegKey HKCU "${APP_KEY}" "InstallDir"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
-SetCompressorDictSize 64
+SetCompressorDictSize 128
 BrandingText "Forge AI ${VERSION}"
 ShowInstDetails nevershow
 ShowUninstDetails nevershow

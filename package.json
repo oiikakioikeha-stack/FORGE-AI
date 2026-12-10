@@ -95,7 +95,11 @@
     },
     "portable": {
       "artifactName": "ForgeAI-Portable-${version}.${ext}"
-    }
+    },
+    "electronLanguages": [
+      "pt-BR",
+      "en-US"
+    ]
   },
   "repository": {
     "type": "git",
