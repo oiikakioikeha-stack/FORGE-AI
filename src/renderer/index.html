@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Forge AI</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="app">
+    <header id="topbar">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span class="brand-name">Forge&nbsp;AI</span></div>
+      <button id="project-btn" class="chip" title="Abrir pasta do projeto"></button>
+      <div class="spacer"></div>
+      <label class="model-pick"><span class="muted">Modelo</span><select id="model-select" aria-label="Modelo em uso"></select></label>
+    </header>
+    <div id="body">
+      <nav id="activity" aria-label="Navegação">
+        <button data-view="chat" class="act active" title="Conversa" aria-label="Conversa"></button>
+        <button data-view="code" class="act" title="Código" aria-label="Código"></button>
+        <div class="spacer"></div>
+        <button data-view="settings" class="act" title="Configurações" aria-label="Configurações"></button>
+      </nav>
+      <main id="views">
+        <section id="view-chat" class="view active"></section>
+        <section id="view-code" class="view"></section>
+        <section id="view-settings" class="view"></section>
+      </main>
+    </div>
+    <footer id="statusbar"><span id="st-model"></span><span class="spacer"></span><span id="st-msg"></span></footer>
+  </div>
+  <div id="modal-root"></div>
+  <div id="toast-root" aria-live="polite"></div>
+  <script src="renderer.js"></script>
+</body>
+</html>
