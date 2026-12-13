@@ -55,7 +55,7 @@ Section "Forge AI" SecMain
   IfFileExists "$INSTDIR\${APP_EXE}" 0 not_installed
     Delete "$INSTDIR\${APP_EXE}"
     IfErrors 0 not_installed
-      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "O Forge AI está aberto. Feche-o e clique em Repetir." IDRETRY retry_close
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "O Forge AI está aberto. Feche-o e clique em Repetir." /SD IDCANCEL IDRETRY retry_close
       Abort
   not_installed:
 
@@ -86,7 +86,7 @@ Section "Uninstall"
   ClearErrors
   Delete "$INSTDIR\${APP_EXE}"
   IfErrors 0 +3
-    MessageBox MB_OK|MB_ICONEXCLAMATION "O Forge AI está aberto. Feche-o e execute a desinstalação novamente."
+    MessageBox MB_OK|MB_ICONEXCLAMATION "O Forge AI está aberto. Feche-o e execute a desinstalação novamente." /SD IDOK
     Abort
 
   Delete "$SMPROGRAMS\Forge AI.lnk"
@@ -95,9 +95,18 @@ Section "Uninstall"
   DeleteRegKey HKCU "${APP_KEY}"
 
   ; Dados do usuário (conversas, configurações, chaves criptografadas) só são apagados se você pedir.
-  MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "Apagar também seus dados do Forge AI (conversas, configurações e chaves de API salvas)?" IDNO keep_data
+  ; Em desinstalação silenciosa (/S) a resposta padrão é NÃO apagar.
+  MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "Apagar também suas conversas e configurações do Forge AI?" /SD IDNO IDNO keep_data
     RMDir /r "$APPDATA\Forge AI"
   keep_data:
+
+  ; A IA baixada (motor + modelos) ocupa vários GB e fica em %LOCALAPPDATA%\Forge AI\engine.
+  ; Arquivos .gguf que você escolheu por conta própria nunca ficam ali dentro e não são tocados.
+  IfFileExists "$LOCALAPPDATA\Forge AI\engine\*.*" 0 keep_ai
+    MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "Apagar também a IA baixada (motor e modelos, vários GB)?$\r$\n$\r$\nSe você reinstalar o Forge AI depois, ela precisará ser baixada de novo." /SD IDNO IDNO keep_ai
+      RMDir /r "$LOCALAPPDATA\Forge AI\engine"
+      RMDir "$LOCALAPPDATA\Forge AI"
+  keep_ai:
 
   ; $INSTDIR sempre termina em "Forge AI" (garantido na instalação).
   RMDir /r "$INSTDIR"

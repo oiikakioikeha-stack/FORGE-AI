@@ -18,6 +18,8 @@ export interface ChatResult {
   text: string;
   provider: string;
   model: string;
+  /** Why generation stopped, when the provider says so (e.g. "stop", "length"). "length" = cut off. */
+  finishReason?: string;
 }
 
 export type ProviderKind = 'anthropic' | 'openai' | 'gemini' | 'ollama' | 'openai-compatible';

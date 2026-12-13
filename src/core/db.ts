@@ -17,6 +17,8 @@ export interface MessageRow {
   content: string;
   model: string | null;
   created_at: number;
+  /** Como a resposta terminou: "stop" (normal), "length" (cortada pelo limite) ou "cancelled" (interrompida). */
+  finish: string | null;
 }
 
 export interface NoteRow {
@@ -65,6 +67,9 @@ export class Store {
       CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
     `);
     this.db.exec('PRAGMA foreign_keys = ON;');
+    // Bancos criados pela versão 0.1 não têm a coluna "finish".
+    const cols = this.db.prepare('PRAGMA table_info(messages)').all() as unknown as { name: string }[];
+    if (!cols.some((c) => c.name === 'finish')) this.db.exec('ALTER TABLE messages ADD COLUMN finish TEXT');
   }
 
   close(): void {
@@ -94,15 +99,23 @@ export class Store {
     this.db.prepare('DELETE FROM conversations WHERE id = ? AND project = ?').run(id, project);
   }
 
-  addMessage(project: string, conversationId: number, role: MessageRow['role'], content: string, model?: string): number {
+  addMessage(project: string, conversationId: number, role: MessageRow['role'], content: string, model?: string, finish?: string): number {
     const owns = this.db.prepare('SELECT 1 FROM conversations WHERE id = ? AND project = ?').get(conversationId, project);
     if (!owns) throw new Error('Conversa não pertence a este projeto.');
     const now = Date.now();
     const r = this.db
-      .prepare('INSERT INTO messages(conversation_id,role,content,model,created_at) VALUES(?,?,?,?,?)')
-      .run(conversationId, role, content, model ?? null, now);
+      .prepare('INSERT INTO messages(conversation_id,role,content,model,created_at,finish) VALUES(?,?,?,?,?,?)')
+      .run(conversationId, role, content, model ?? null, now, finish ?? null);
     this.db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(now, conversationId);
     return Number(r.lastInsertRowid);
+  }
+
+  /** Troca o texto (e o motivo do fim) de uma mensagem existente, ex.: ao anexar a continuação de uma resposta cortada. */
+  updateMessage(project: string, conversationId: number, messageId: number, content: string, finish?: string): void {
+    const owns = this.db.prepare('SELECT 1 FROM conversations WHERE id = ? AND project = ?').get(conversationId, project);
+    if (!owns) throw new Error('Conversa não pertence a este projeto.');
+    this.db.prepare('UPDATE messages SET content = ?, finish = ? WHERE id = ? AND conversation_id = ?').run(content, finish ?? null, messageId, conversationId);
+    this.db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(Date.now(), conversationId);
   }
 
   getMessages(project: string, conversationId: number): MessageRow[] {

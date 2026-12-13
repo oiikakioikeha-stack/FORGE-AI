@@ -4,3 +4,5 @@ release/
 .forge/
 *.log
 release-small/
+.e2e-tmp/
+release-*/

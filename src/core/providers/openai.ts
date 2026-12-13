@@ -15,7 +15,12 @@ export class OpenAIProvider implements Provider {
       stream: true,
     };
     if (opts.temperature !== undefined) body.temperature = opts.temperature;
-    if (opts.maxTokens !== undefined) body.max_completion_tokens = opts.maxTokens;
+    // OpenAI's newer models want max_completion_tokens; every other OpenAI-compatible server
+    // (llama.cpp, LM Studio, vLLM…) understands the classic max_tokens.
+    if (opts.maxTokens !== undefined) {
+      if (this.config.kind === 'openai') body.max_completion_tokens = opts.maxTokens;
+      else body.max_tokens = opts.maxTokens;
+    }
 
     const headers: Record<string, string> = { 'content-type': 'application/json' };
     if (this.config.apiKey) headers.authorization = `Bearer ${this.config.apiKey}`;
@@ -35,14 +40,17 @@ export class OpenAIProvider implements Provider {
     await failIfNotOk(res, this.config.label);
 
     let text = '';
+    let finishReason: string | undefined;
     for await (const ev of readSse(res)) {
-      const chunk = (ev as { choices?: { delta?: { content?: string } }[] }).choices?.[0]?.delta?.content;
+      const choice = (ev as { choices?: { delta?: { content?: string }; finish_reason?: string | null }[] }).choices?.[0];
+      const chunk = choice?.delta?.content;
       if (chunk) {
         text += chunk;
         opts.onToken?.(chunk);
       }
+      if (choice?.finish_reason) finishReason = choice.finish_reason;
     }
-    return { text, provider: this.config.id, model: opts.model };
+    return { text, provider: this.config.id, model: opts.model, finishReason };
   }
 
   async listModels(): Promise<string[]> {

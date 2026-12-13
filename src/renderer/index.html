@@ -9,26 +9,23 @@
 </head>
 <body>
   <div id="app">
-    <header id="topbar">
-      <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span class="brand-name">Forge&nbsp;AI</span></div>
-      <button id="project-btn" class="chip" title="Abrir pasta do projeto"></button>
-      <div class="spacer"></div>
-      <label class="model-pick"><span class="muted">Modelo</span><select id="model-select" aria-label="Modelo em uso"></select></label>
-    </header>
-    <div id="body">
-      <nav id="activity" aria-label="Navegação">
-        <button data-view="chat" class="act active" title="Conversa" aria-label="Conversa"></button>
-        <button data-view="code" class="act" title="Código" aria-label="Código"></button>
-        <div class="spacer"></div>
-        <button data-view="settings" class="act" title="Configurações" aria-label="Configurações"></button>
-      </nav>
-      <main id="views">
-        <section id="view-chat" class="view active"></section>
-        <section id="view-code" class="view"></section>
-        <section id="view-settings" class="view"></section>
-      </main>
-    </div>
-    <footer id="statusbar"><span id="st-model"></span><span class="spacer"></span><span id="st-msg"></span></footer>
+    <aside id="side" aria-label="Conversas">
+      <div class="brand"><span class="brand-mark" aria-hidden="true"></span><span class="brand-name">Forge AI</span></div>
+      <button id="new-chat" class="btn primary wide" type="button" title="Nova conversa (Ctrl+N)"></button>
+      <nav id="conv-list" aria-label="Histórico de conversas"></nav>
+      <div class="side-foot"><button id="open-settings" class="side-link" type="button"></button></div>
+    </aside>
+    <main id="main">
+      <header id="topbar">
+        <h1 id="title">Nova conversa</h1>
+        <span class="spacer"></span>
+        <button id="ai-chip" class="status-chip" type="button"></button>
+      </header>
+      <div id="banner" hidden></div>
+      <section id="view-chat" class="view active"></section>
+      <section id="view-setup" class="view"></section>
+      <section id="view-settings" class="view"></section>
+    </main>
   </div>
   <div id="modal-root"></div>
   <div id="toast-root" aria-live="polite"></div>

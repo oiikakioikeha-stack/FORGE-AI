@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { classifyCommand, isSensitiveFile, redactSecrets, resolveInside, scrubbedEnv } from '../src/core/safety';
 import { CredentialVault, Cipher } from '../src/core/vault';
 import { Store } from '../src/core/db';
@@ -136,6 +137,50 @@ describe('store: persistence and project isolation', () => {
     s1.setSetting('theme', 'dark');
     s1.close();
     expect(new Store(f).getSetting('theme', 'light')).toBe('dark');
+  });
+  it('grava como a resposta terminou e permite anexar a continuação à mesma mensagem', () => {
+    const s = new Store(':memory:');
+    const c = s.createConversation('A', 't');
+    const u = s.addMessage('A', c, 'user', 'faça um jogo');
+    const a = s.addMessage('A', c, 'assistant', 'parte 1', 'Qwen (local)', 'length');
+    expect(s.getMessages('A', c).map((m) => [m.id, m.finish])).toEqual([[u, null], [a, 'length']]);
+    const before = s.listConversations('A')[0].updated_at;
+    s.updateMessage('A', c, a, 'parte 1 + parte 2', 'stop');
+    const m = s.getMessages('A', c).find((x) => x.id === a)!;
+    expect([m.content, m.finish, m.model]).toEqual(['parte 1 + parte 2', 'stop', 'Qwen (local)']);
+    expect(s.listConversations('A')[0].updated_at).toBeGreaterThanOrEqual(before);
+    expect(s.getMessages('A', c)).toHaveLength(2); // não criou uma mensagem nova
+  });
+  it('não deixa uma conversa mexer em mensagens de outra', () => {
+    const s = new Store(':memory:');
+    const a = s.createConversation('A', 'a');
+    const b = s.createConversation('A', 'b');
+    const other = s.createConversation('B', 'b');
+    const m = s.addMessage('A', a, 'assistant', 'original', 'x', 'stop');
+    expect(() => s.updateMessage('B', a, m, 'invadido')).toThrow(); // projeto errado
+    expect(() => s.updateMessage('A', other, m, 'invadido')).toThrow(); // conversa de outro projeto
+    s.updateMessage('A', b, m, 'invadido'); // conversa certa do projeto, mas a mensagem é de outra: não altera nada
+    expect(s.getMessages('A', a)[0].content).toBe('original');
+  });
+  it('abre um banco da versão 0.1 (sem a coluna "finish") sem perder as conversas', () => {
+    const f = path.join(tmp, 'v01.sqlite');
+    const old = new DatabaseSync(f);
+    old.exec(`
+      CREATE TABLE conversations(id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, title TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+      CREATE TABLE messages(id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, role TEXT NOT NULL, content TEXT NOT NULL, model TEXT, created_at INTEGER NOT NULL);
+      CREATE TABLE notes(id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT NOT NULL, text TEXT NOT NULL, created_at INTEGER NOT NULL);
+      CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      INSERT INTO conversations VALUES(1,'geral','antiga',1000,2000);
+      INSERT INTO messages VALUES(1,1,'user','oi',NULL,1000);
+      INSERT INTO messages VALUES(2,1,'assistant','olá','anthropic/claude',1500);
+    `);
+    old.close();
+    const s = new Store(f);
+    const msgs = s.getMessages('geral', 1);
+    expect(msgs.map((m) => [m.content, m.finish])).toEqual([['oi', null], ['olá', null]]);
+    s.addMessage('geral', 1, 'assistant', 'nova', 'local', 'length');
+    s.close();
+    expect(new Store(f).getMessages('geral', 1).map((m) => m.finish)).toEqual([null, null, 'length']); // abrir de novo não quebra a migração
   });
 });
 

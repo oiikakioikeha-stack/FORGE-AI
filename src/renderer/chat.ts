@@ -1,338 +1,385 @@
-import { $, api, confirmDialog, fmtTime, h, icon, modal, renderMarkdown, stripActions, toast } from './dom';
-import { Conversation, Problem, log, state } from './state';
+import { OutputFile, extractFiles, mergeContinuation, parseMessage } from '../core/blocks';
+import { api, copyText, h, icon, toast } from './dom';
+import { renderMessageBody, renderSegments } from './render';
+import { Msg, bus, state } from './state';
 
-interface MsgRow { id: number; role: 'user' | 'assistant' | 'system'; content: string; model: string | null; created_at: number }
+/** Resposta que está sendo escrita agora (só uma por vez em todo o app). */
 interface Live {
-  convId: number;
-  body: HTMLElement;
-  steps: HTMLElement;
-  status: HTMLElement;
+  conversationId: number;
+  isContinue: boolean;
+  /** Em "Continuar": o que já existia da resposta. */
+  base: string;
   text: string;
+  status: string;
+  raf: number | null;
+  el: HTMLElement | null;
+  body: HTMLElement | null;
+  dots: HTMLElement | null;
+  statusText: HTMLElement | null;
 }
+interface ChatErr { conversationId: number; text: string; needsSetup: boolean }
+interface DoneEvent { conversationId: number; messageId?: number; text?: string; finish?: string; model?: string; cancelled?: boolean; error?: string; needsSetup?: boolean }
+interface ChatEvent { conversationId: number; type: 'token' | 'status'; text: string }
 
-let root: HTMLElement;
-let convs: Conversation[] = [];
-let activeConv: number | null = null;
+const STARTERS: { tag: string; title: string; prompt: string }[] = [
+  { tag: 'Python', title: 'Jogo da cobrinha', prompt: 'Crie um jogo da cobrinha (snake) em Python com pygame, com pontuação, recorde salvo em arquivo e tela de game over. Quero o código completo e como rodar.' },
+  { tag: 'Java', title: 'Mod de Minecraft com Fabric', prompt: 'Crie um mod de Minecraft Java Edition com Fabric que adiciona uma espada de rubi (com dano maior que a de diamante) e o minério de rubi. Mostre todos os arquivos necessários (build.gradle, fabric.mod.json, classes e recursos) e diga para qual versão do jogo o código foi escrito.' },
+  { tag: 'Node.js', title: 'API de tarefas', prompt: 'Crie uma API REST em Node.js com Express para uma lista de tarefas (criar, listar, editar e apagar), com validação dos dados, armazenamento em arquivo JSON e instruções para rodar.' },
+  { tag: 'C#', title: 'Personagem no Unity', prompt: 'Escreva um script em C# para Unity de controle de personagem em terceira pessoa, com andar, correr, pular e câmera que segue o jogador.' },
+  { tag: 'Luau', title: 'Loja para Roblox', prompt: 'Crie um sistema de loja para Roblox em Luau, com script de servidor e de cliente, interface simples e validação no servidor contra exploits.' },
+  { tag: 'HTML', title: 'Página para loja online', prompt: 'Crie uma página moderna e responsiva em HTML, CSS e JavaScript para uma loja online, com vitrine de produtos, carrinho simples e botão de WhatsApp.' },
+];
+
 let live: Live | null = null;
-let busy = false;
+let lastError: ChatErr | null = null;
+let messages: Msg[] = [];
+let loadToken = 0;
+let stick = true;
 
-let listEl: HTMLElement;
-let msgsEl: HTMLElement;
-let inputEl: HTMLTextAreaElement;
+let scroller: HTMLElement;
+let thread: HTMLElement;
+let empty: HTMLElement;
+let input: HTMLTextAreaElement;
 let sendBtn: HTMLButtonElement;
-let chipsEl: HTMLElement;
+let liveHint: HTMLElement;
+let toBottom: HTMLButtonElement;
 
+// ---- ajudas ----------------------------------------------------------------------------------
+const nearBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+function scrollToBottom(force = false): void {
+  if (force || stick) scroller.scrollTop = scroller.scrollHeight;
+}
+function autosize(): void {
+  input.style.height = 'auto';
+  input.style.height = `${Math.min(input.scrollHeight, 220)}px`;
+}
+const avatar = (forging = false): HTMLElement => h('div', { class: `avatar${forging ? ' forging' : ''}`, 'aria-hidden': 'true' }, h('span', { class: 'brand-mark' }));
+
+/** True se a IA está escrevendo (em qualquer conversa, ou numa conversa específica). */
+export function isGenerating(conversationId?: number): boolean {
+  return live !== null && (conversationId === undefined || live.conversationId === conversationId);
+}
+export function focusInput(): void {
+  input?.focus();
+}
+
+// ---- construção da tela -----------------------------------------------------------------------
 export function initChat(container: HTMLElement): void {
-  root = container;
-  window.forge.listen('chat:event', onEvent);
-  window.forge.listen('chat:done', onDone);
-  window.forge.listen('approval:request', onApproval);
-  document.addEventListener('forge:context-changed', renderChips);
-  render();
-}
+  empty = h('div', { class: 'empty' },
+    h('h2', {}, 'O que vamos construir?'),
+    h('p', { class: 'lede' }, 'Conte em português o que você quer: um jogo, um mod, um site, uma API, um script. A IA escreve os arquivos completos e você copia ou salva.'),
+    h('ul', { class: 'starters' }, STARTERS.map((s) => h('li', {}, h('button', { class: 'starter', type: 'button', title: s.prompt, onclick: () => useStarter(s.prompt) }, h('span', { class: 'tag' }, s.tag), h('span', { class: 'ttl' }, s.title))))),
+    h('p', { class: 'fine' }, 'Funciona em qualquer linguagem. Os exemplos só preenchem a caixa de mensagem, e você pode editar antes de enviar.'));
+  thread = h('div', { class: 'thread' });
+  scroller = h('div', { class: 'scroller' }, empty, thread);
+  scroller.addEventListener('scroll', () => {
+    stick = nearBottom();
+    toBottom.hidden = stick || !hasContent();
+  }, { passive: true });
 
-function render(): void {
-  root.replaceChildren();
-  if (!state.project) {
-    root.append(
-      h('div', { class: 'empty', style: 'margin:auto;max-width:460px' },
-        h('h2', { style: 'color:var(--text);margin:0 0 8px' }, 'Bem-vindo ao Forge AI'),
-        h('p', {}, 'Abra a pasta de um projeto (ou crie uma pasta vazia) para começar. A IA só enxerga o que estiver dentro dela.'),
-        h('button', { class: 'btn primary', onclick: () => document.dispatchEvent(new CustomEvent('forge:pick-project')) }, icon('folder'), 'Abrir pasta do projeto'),
-        h('p', { class: 'note', style: 'margin-top:18px' }, 'Antes de conversar, configure ao menos um provedor em Configurações (chave de API) ou use um modelo local com o Ollama.'),
-      ),
-    );
-    return;
-  }
-  listEl = h('div', { class: 'side-list' });
-  msgsEl = h('div', { id: 'messages' });
-  chipsEl = h('div', { class: 'ctx-chips' });
-  inputEl = h('textarea', { rows: 1, placeholder: 'Descreva o que você quer criar, corrigir ou analisar…', 'aria-label': 'Mensagem' });
-  sendBtn = h('button', { class: 'btn primary', title: 'Enviar (Enter)', onclick: () => (busy ? cancel() : void send()) }, icon('send'), 'Enviar');
-  inputEl.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      if (!busy) void send();
-    }
+  toBottom = h('button', { class: 'to-bottom', type: 'button', title: 'Ir para o fim da conversa', 'aria-label': 'Ir para o fim da conversa', onclick: () => { stick = true; scrollToBottom(true); toBottom.hidden = true; } }, icon('chevron'));
+  toBottom.hidden = true;
+
+  input = h('textarea', { class: 'composer-input', rows: '1', 'aria-label': 'Mensagem para a IA', spellcheck: 'true' });
+  sendBtn = h('button', { class: 'send', type: 'button' }, icon('send'));
+  liveHint = h('span', { class: 'live-hint' });
+  const composer = h('div', { class: 'composer' },
+    h('div', { class: 'composer-box' }, input, sendBtn),
+    h('div', { class: 'composer-hint' }, h('span', {}, 'Enter envia'), h('span', {}, 'Shift+Enter quebra a linha'), liveHint, h('span', { class: 'grow' }), h('span', { class: 'caution' }, 'A IA pode errar: teste o código antes de usar.')));
+
+  input.addEventListener('input', () => { autosize(); updateComposer(); });
+  input.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
+    e.preventDefault();
+    if (live) toast('Aguarde a resposta terminar ou clique em Parar.');
+    else void send(input.value);
   });
-  inputEl.addEventListener('input', () => {
-    inputEl.style.height = 'auto';
-    inputEl.style.height = `${Math.min(inputEl.scrollHeight, 220)}px`;
-  });
-  root.append(
-    h('aside', { class: 'side' },
-      h('div', { class: 'side-head' }, h('span', {}, 'Conversas'), h('button', { class: 'icon-btn', title: 'Nova conversa', onclick: () => void newConversation() }, icon('plus'))),
-      listEl,
-    ),
-    h('div', { class: 'chat-col' },
-      msgsEl,
-      h('div', { class: 'composer' }, h('div', { class: 'composer-inner' },
-        chipsEl,
-        h('div', { class: 'composer-row' }, inputEl, sendBtn),
-        h('div', { class: 'hint' },
-          h('span', {}, 'Enter envia · Shift+Enter nova linha'),
-          h('span', {}, 'Use ', h('b', {}, '+ contexto'), ' no explorador para escolher arquivos que a IA deve ler'),
-        ),
-      )),
-    ),
-  );
-  renderChips();
-  void reloadConversations();
+  sendBtn.addEventListener('click', () => (live ? void stop() : void send(input.value)));
+
+  container.replaceChildren(scroller, toBottom, composer);
+  updateComposer();
+
+  window.forge.listen('chat:event', (ev: ChatEvent) => onEvent(ev));
+  window.forge.listen('chat:done', (d: DoneEvent) => void onDone(d));
 }
 
-export async function onProjectChanged(): Promise<void> {
-  activeConv = null;
-  live = null;
-  state.contextPaths.clear();
-  render();
+function hasContent(): boolean {
+  return messages.length > 0 || live !== null;
 }
 
-export async function reloadConversations(): Promise<void> {
-  if (!state.project) return;
-  convs = await api<Conversation[]>('conv:list');
-  if (activeConv === null && convs.length) activeConv = convs[0].id;
-  renderList();
-  await renderMessages();
+function useStarter(prompt: string): void {
+  input.value = prompt;
+  autosize();
+  updateComposer();
+  input.focus();
+  input.setSelectionRange(prompt.length, prompt.length);
 }
 
-function renderList(): void {
-  listEl.replaceChildren();
-  if (!convs.length) listEl.append(h('div', { class: 'empty' }, 'Nenhuma conversa neste projeto ainda.'));
-  for (const c of convs) {
-    listEl.append(
-      h('div', { class: `conv ${c.id === activeConv ? 'active' : ''}`, title: `Atualizada em ${fmtTime(c.updated_at)}`, onclick: () => void selectConv(c.id) },
-        h('span', { class: 't' }, c.title),
-        h('button', { class: 'icon-btn', title: 'Excluir conversa', onclick: async (e: Event) => {
-          e.stopPropagation();
-          if (!(await confirmDialog('Excluir conversa', `Excluir "${c.title}" e todas as suas mensagens?`, 'Excluir', true))) return;
-          await api('conv:delete', c.id);
-          if (activeConv === c.id) activeConv = null;
-          await reloadConversations();
-        } }, icon('trash')),
-      ),
-    );
-  }
+function updateComposer(): void {
+  const busy = live !== null;
+  sendBtn.replaceChildren(icon(busy ? 'stop' : 'send'));
+  sendBtn.classList.toggle('stop', busy);
+  sendBtn.disabled = !busy && input.value.trim() === '';
+  const label = busy ? 'Parar a resposta' : 'Enviar mensagem';
+  sendBtn.title = label;
+  sendBtn.setAttribute('aria-label', label);
+  input.placeholder = busy ? 'A IA está escrevendo. Você já pode ir preparando a próxima mensagem…' : 'Descreva o que você quer criar (jogo, mod, site, API, script…)';
+  liveHint.textContent = busy && live!.conversationId !== state.currentId ? 'A IA está respondendo em outra conversa.' : '';
 }
 
-async function selectConv(id: number): Promise<void> {
-  if (busy) return toast('Aguarde a resposta atual terminar ou cancele-a.');
-  activeConv = id;
-  renderList();
-  await renderMessages();
+// ---- conversas --------------------------------------------------------------------------------
+export async function refreshConversations(): Promise<void> {
+  state.conversations = await api<typeof state.conversations>('conv:list');
+  bus.emit('conversations-changed');
 }
 
-async function newConversation(): Promise<number> {
-  const id = await api<number>('conv:create');
-  activeConv = id;
-  convs = await api<Conversation[]>('conv:list');
-  renderList();
-  await renderMessages();
-  inputEl.focus();
-  return id;
+async function reloadMessages(): Promise<void> {
+  const id = state.currentId;
+  const token = ++loadToken;
+  const rows = id === null ? [] : await api<Msg[]>('conv:messages', id);
+  if (token === loadToken) messages = rows;
 }
 
-async function renderMessages(): Promise<void> {
-  msgsEl.replaceChildren();
-  if (activeConv === null) {
-    msgsEl.append(h('div', { class: 'empty', style: 'margin-top:12vh' }, h('h3', { style: 'color:var(--text)' }, state.project?.name ?? ''), 'Comece descrevendo uma tarefa de programação.'));
-    return;
-  }
-  const rows = await api<MsgRow[]>('conv:messages', activeConv);
-  for (const m of rows) msgsEl.append(messageEl(m.role, m.content, m.model));
-  scrollDown();
-}
-
-function messageEl(role: string, content: string, model?: string | null): HTMLElement {
-  const body = h('div', { class: 'body' });
-  if (role === 'user') body.textContent = content;
-  else body.append(renderMarkdown(content));
-  return h('div', { class: `msg ${role}` }, h('div', { class: 'who' }, role === 'user' ? 'Você' : 'Forge AI', model ? h('span', { class: 'mono' }, model) : null), body);
-}
-
-const scrollDown = () => requestAnimationFrame(() => { msgsEl.scrollTop = msgsEl.scrollHeight; });
-
-function renderChips(): void {
-  if (!chipsEl) return;
-  chipsEl.replaceChildren(
-    ...[...state.contextPaths].map((p) =>
-      h('span', { class: 'chip', title: p }, icon('paperclip'), p.split('/').pop() ?? p,
-        h('button', { class: 'icon-btn', 'aria-label': `Remover ${p} do contexto`, onclick: () => { state.contextPaths.delete(p); document.dispatchEvent(new CustomEvent('forge:context-changed')); } }, icon('x'))),
-    ),
-  );
-}
-
-async function send(): Promise<void> {
-  const text = inputEl.value.trim();
-  if (!text || busy) return;
-  const sel = state.settings.selection;
-  const prov = state.settings.providers.find((p) => p.id === sel.providerId);
-  if (prov && prov.kind !== 'ollama' && prov.kind !== 'openai-compatible' && !prov.hasKey) {
-    toast(`Configure a chave de API de "${prov.label}" em Configurações, ou escolha outro modelo.`, 'bad', 6000);
-  }
+/** Abre uma conversa existente, ou a tela de "nova conversa" (id nulo). */
+export async function openConversation(id: number | null): Promise<void> {
+  state.currentId = id;
+  lastError = lastError && lastError.conversationId === id ? lastError : null;
   try {
-    const convId = activeConv ?? (await newConversation());
-    inputEl.value = '';
-    inputEl.style.height = 'auto';
-    msgsEl.querySelector('.empty')?.remove();
-    msgsEl.append(messageEl('user', text));
-
-    const body = h('div', { class: 'body' });
-    const steps = h('div', { class: 'steps' });
-    const status = h('div', { class: 'thinking' }, h('i'), h('i'), h('i'), h('span', {}, 'Iniciando…'));
-    const wrap = h('div', { class: 'msg assistant' }, h('div', { class: 'who' }, 'Forge AI', h('span', { class: 'mono' }, `${sel.providerId}/${sel.modelId}`)), body, steps, status);
-    msgsEl.append(wrap);
-    live = { convId, body, steps, status, text: '' };
-    setBusy(true);
-    scrollDown();
-    log(`Pedido enviado a ${sel.providerId}/${sel.modelId} (${state.contextPaths.size} arquivo(s) de contexto)`);
-    await api('chat:send', { conversationId: convId, text, contextPaths: [...state.contextPaths] });
+    await reloadMessages();
   } catch (e) {
-    setBusy(false);
+    messages = [];
+    toast((e as Error).message, 'bad');
+  }
+  stick = true;
+  renderThread();
+  scrollToBottom(true);
+  updateComposer();
+  bus.emit('conversation-changed');
+  if (id === null) input.focus();
+}
+
+function renderThread(): void {
+  const cur = state.currentId;
+  const liveHere = live !== null && live.conversationId === cur;
+  // Ao continuar, a última resposta é mostrada pelo elemento "vivo" (texto antigo + novo).
+  const shown = liveHere && live!.isContinue ? messages.slice(0, -1) : messages;
+  const prevTop = scroller.scrollTop;
+  const frag = document.createDocumentFragment();
+  shown.forEach((m, i) => {
+    if (m.role === 'user') frag.append(userEl(m));
+    else if (m.role === 'assistant') frag.append(assistantEl(m, i === shown.length - 1 && live === null));
+  });
+  if (liveHere) frag.append(liveEl());
+  if (lastError && lastError.conversationId === cur) frag.append(errorEl(lastError));
+  thread.replaceChildren(frag);
+  const isEmpty = shown.length === 0 && !liveHere && !(lastError && lastError.conversationId === cur);
+  empty.hidden = !isEmpty;
+  thread.hidden = isEmpty;
+  scroller.classList.toggle('is-empty', isEmpty);
+  if (!stick) scroller.scrollTop = prevTop;
+  toBottom.hidden = stick || isEmpty;
+}
+
+function userEl(m: Msg): HTMLElement {
+  return h('div', { class: 'msg user', dataset: { id: String(m.id) } }, h('div', { class: 'bubble' }, m.content));
+}
+
+function assistantEl(m: Msg, last: boolean): HTMLElement {
+  const body = h('div', { class: 'body' });
+  const segs = renderMessageBody(body, m.content, true);
+  const files = extractFiles(segs);
+  const foot = h('div', { class: 'msg-foot' });
+  if (m.model) foot.append(h('span', { class: 'meta' }, m.model));
+  foot.append(h('span', { class: 'grow' }));
+  if (files.length >= 2) {
+    foot.append(h('button', { class: 'btn small ghost', type: 'button', title: 'Salvar todos os arquivos desta resposta num único .zip', onclick: () => void saveZip(files) }, icon('download'), `Salvar tudo (${files.length} arquivos, .zip)`));
+  }
+  foot.append(h('button', { class: 'btn small ghost', type: 'button', title: 'Copiar a resposta inteira', onclick: () => {
+    void copyText(m.content).then(() => toast('Resposta copiada.', 'good', 1600), () => toast('Não consegui copiar.', 'bad'));
+  } }, icon('copy'), 'Copiar resposta'));
+  const content = h('div', { class: 'content' }, body, foot);
+  if (last && (m.finish === 'length' || m.finish === 'cancelled')) content.append(continueBanner(m.finish));
+  return h('div', { class: 'msg assistant', dataset: { id: String(m.id) } }, avatar(), content);
+}
+
+function continueBanner(finish: string): HTMLElement {
+  const text = finish === 'length' ? 'A resposta foi cortada porque chegou ao limite de tamanho da IA.' : 'A resposta foi interrompida antes do fim.';
+  return h('div', { class: 'notice warn', role: 'status' }, icon('alert'), h('div', { class: 'grow' }, text), h('button', { class: 'btn small primary', type: 'button', onclick: () => void continueReply() }, icon('play'), 'Continuar de onde parou'));
+}
+
+function errorEl(e: ChatErr): HTMLElement {
+  const last = messages[messages.length - 1];
+  const canRetry = !e.needsSetup && !!last && last.role === 'user';
+  return h('div', { class: 'msg notice-row' },
+    h('div', { class: 'notice bad', role: 'alert' }, icon('alert'),
+      h('div', { class: 'grow' }, h('b', {}, 'Não consegui responder'), h('p', {}, e.text)),
+      e.needsSetup ? h('button', { class: 'btn small primary', type: 'button', onclick: () => bus.emit('open-view', 'setup') }, 'Abrir a instalação da IA') : null,
+      canRetry ? h('button', { class: 'btn small primary', type: 'button', onclick: () => void retry() }, icon('refresh'), 'Tentar de novo') : null));
+}
+
+async function saveZip(files: OutputFile[]): Promise<void> {
+  try {
+    const p = await api<string | null>('file:saveZip', { name: 'projeto.zip', files: files.map((f) => ({ name: f.name, content: f.content })) });
+    if (p) toast(`ZIP salvo em ${p}`, 'good', 6000);
+  } catch (e) {
     toast((e as Error).message, 'bad', 7000);
   }
 }
 
-function cancel(): void {
-  if (activeConv !== null) void api('chat:cancel', activeConv);
+// ---- resposta ao vivo --------------------------------------------------------------------------
+function newLive(conversationId: number, isContinue: boolean, base: string): Live {
+  return { conversationId, isContinue, base, text: '', status: '', raf: null, el: null, body: null, dots: null, statusText: null };
 }
 
-function setBusy(b: boolean): void {
-  busy = b;
-  state.hooks.setBusy(b);
-  sendBtn.replaceChildren(icon(b ? 'stop' : 'send'), b ? 'Cancelar' : 'Enviar');
-  sendBtn.classList.toggle('danger', b);
-  sendBtn.classList.toggle('primary', !b);
+function liveEl(): HTMLElement {
+  const l = live!;
+  l.body = h('div', { class: 'body' });
+  l.dots = h('span', { class: 'thinking', 'aria-hidden': 'true' }, h('i'), h('i'), h('i'));
+  l.statusText = h('span', { class: 'status-text' });
+  l.el = h('div', { class: 'msg assistant live' }, avatar(true), h('div', { class: 'content' }, l.body, h('div', { class: 'live-status', role: 'status', 'aria-live': 'polite' }, l.dots, l.statusText)));
+  paintLive();
+  return l.el;
 }
 
-function statusText(t: string): void {
-  const span = live?.status.querySelector('span');
-  if (span) span.textContent = t;
+function schedulePaint(): void {
+  if (live && live.raf === null) live.raf = requestAnimationFrame(paintLive);
 }
 
-interface ChatEvent {
-  conversationId: number;
-  type: 'status' | 'token' | 'file' | 'command' | 'model';
-  text?: string;
-  path?: string;
-  applied?: boolean;
-  command?: string;
-  exitCode?: number | null;
-  timedOut?: boolean;
-  durationMs?: number;
-  skipped?: string;
-  output?: string;
-  problems?: Problem[];
-  provider?: string;
-  model?: string;
-}
-
-function onEvent(e: ChatEvent): void {
-  if (!live || e.conversationId !== live.convId) return;
-  switch (e.type) {
-    case 'status':
-      statusText(e.text ?? '');
-      log(e.text ?? '');
-      break;
-    case 'token':
-      live.text += e.text ?? '';
-      live.body.replaceChildren(renderMarkdown(stripActions(live.text)));
-      scrollDown();
-      break;
-    case 'model':
-      state.hooks.updateStatus();
-      document.getElementById('st-msg')!.textContent = `Respondendo via ${e.provider} / ${e.model}`;
-      break;
-    case 'file':
-      live.steps.append(stepEl(e.applied ? 'ok' : 'skip', `${e.applied ? 'Arquivo gravado' : 'Arquivo NÃO gravado'}: ${e.path}`, e.applied ? 'abrir' : 'recusado', undefined, e.applied ? () => state.hooks.openFile(e.path!) : undefined));
-      log(`${e.applied ? 'Gravado' : 'Recusado'}: ${e.path}`);
-      void state.hooks.refreshTree();
-      scrollDown();
-      break;
-    case 'command': {
-      if (e.skipped) {
-        live.steps.append(stepEl('skip', `$ ${e.command}`, e.skipped));
-        log(`Comando não executado (${e.skipped}): ${e.command}`);
-      } else {
-        const ok = e.exitCode === 0 && !e.timedOut;
-        live.steps.append(stepEl(ok ? 'ok' : 'fail', `$ ${e.command}`, e.timedOut ? 'tempo esgotado' : `saída ${e.exitCode} · ${((e.durationMs ?? 0) / 1000).toFixed(1)}s`, e.output));
-        log(`Comando ${ok ? 'OK' : 'FALHOU'}: ${e.command}`);
-        state.problems = e.problems ?? [];
-        document.dispatchEvent(new CustomEvent('forge:problems'));
-      }
-      scrollDown();
-      break;
-    }
-  }
-}
-
-function stepEl(kind: 'ok' | 'fail' | 'skip', title: string, tag: string, output?: string, onClick?: () => void): HTMLElement {
-  const el = h('div', { class: `step ${kind} ${output || onClick ? 'clickable' : ''}` });
-  const head = h('div', { class: 's-head', onclick: () => { if (onClick) onClick(); else if (output) el.classList.toggle('open'); } }, h('span', { class: 'dot' }), h('span', { class: 'mono' }, title), h('span', { class: 'tag' }, tag));
-  el.append(head);
-  if (output) el.append(h('pre', {}, output));
-  return el;
-}
-
-interface DoneEvent { conversationId: number; text?: string; error?: string; cancelled?: boolean; report?: { filesWritten: string[]; verification: string } }
-
-function onDone(e: DoneEvent): void {
+function paintLive(): void {
   const l = live;
-  if (l && e.conversationId === l.convId) {
-    l.status.remove();
-    if (e.error) {
-      l.body.replaceChildren(h('p', { style: 'color:var(--bad)' }, e.cancelled ? 'Cancelado.' : `Erro: ${e.error}`));
-      if (!e.cancelled) toast(e.error, 'bad', 8000);
-    } else if (e.text) {
-      l.body.replaceChildren(renderMarkdown(e.text));
-      const v = e.report?.verification;
-      document.getElementById('st-msg')!.textContent = v ? `Concluído · status: ${v}` : 'Concluído';
-    }
-    scrollDown();
-  }
-  live = null;
-  setBusy(false);
-  void api<Conversation[]>('conv:list').then((c) => { convs = c; renderList(); });
-  void state.hooks.refreshTree();
-  if (e.report?.filesWritten.length) document.dispatchEvent(new CustomEvent('forge:files-changed', { detail: e.report.filesWritten }));
+  if (!l || !l.body || !l.dots || !l.statusText) return;
+  l.raf = null;
+  const full = l.isContinue ? mergeContinuation(l.base, l.text) : l.text;
+  if (full) renderSegments(l.body, parseMessage(full), false);
+  l.dots.hidden = l.text !== '';
+  if (l.statusText.textContent !== l.status) l.statusText.textContent = l.status;
+  scrollToBottom();
 }
 
-interface DiffLine { type: 'same' | 'add' | 'del'; text: string }
-interface Approval {
-  id: string;
-  kind: 'write' | 'run';
-  path?: string;
-  isNew?: boolean;
-  diff?: DiffLine[];
-  command?: string;
-  reason?: string;
-}
-
-function onApproval(req: Approval): void {
-  const answer = (ok: boolean) => void api('approval:respond', { id: req.id, ok });
-  let body: HTMLElement;
-  let title: string;
-  if (req.kind === 'write') {
-    title = req.isNew ? `Criar arquivo: ${req.path}` : `Alterar arquivo: ${req.path}`;
-    body = h('div', {},
-      h('p', { class: 'note' }, req.isNew ? 'Arquivo novo.' : 'Uma cópia da versão atual será guardada em .forge/backups antes da alteração; você poderá restaurá-la pelo histórico.'),
-      h('div', { class: 'diff' }, (req.diff ?? []).map((d) => h('div', { class: d.type === 'same' ? '' : d.type }, `${d.type === 'add' ? '+ ' : d.type === 'del' ? '- ' : '  '}${d.text}`))),
-    );
+function onEvent(ev: ChatEvent): void {
+  if (!live || ev.conversationId !== live.conversationId) return;
+  if (ev.type === 'token') {
+    live.text += ev.text;
+    // Avisos de "carregando/escrevendo" somem quando o texto começa; os outros (conversa longa, troca de provedor) ficam.
+    if (live.status === 'Escrevendo…' || live.status.startsWith('Carregando')) live.status = '';
   } else {
-    title = 'Executar comando';
-    body = h('div', {},
-      h('p', {}, 'A IA quer executar este comando na pasta do projeto:'),
-      h('pre', { class: 'diff', style: 'padding:10px' }, req.command ?? ''),
-      h('p', { class: 'note' }, `Motivo da confirmação: ${req.reason}. A execução tem limite de tempo e não recebe suas chaves de API.`),
-    );
+    live.status = ev.text;
   }
-  let answered = false;
-  modal({
-    title,
-    body,
-    actions: [
-      { label: 'Recusar', onClick: () => { answered = true; answer(false); } },
-      { label: req.kind === 'write' ? 'Aprovar e gravar' : 'Executar', kind: 'primary', onClick: () => { answered = true; answer(true); } },
-    ],
-    onClose: () => { if (!answered) answer(false); },
-  });
+  schedulePaint();
+}
+
+async function onDone(d: DoneEvent): Promise<void> {
+  if (live && live.conversationId === d.conversationId) {
+    if (live.raf !== null) cancelAnimationFrame(live.raf);
+    live = null;
+  }
+  if (d.error) lastError = { conversationId: d.conversationId, text: d.error, needsSetup: !!d.needsSetup };
+  updateComposer();
+  try {
+    await refreshConversations();
+    if (state.currentId === d.conversationId) {
+      await reloadMessages();
+      renderThread();
+      scrollToBottom();
+    }
+  } catch (e) {
+    toast((e as Error).message, 'bad');
+  }
+  updateComposer();
+  if (d.cancelled && !d.text) toast('Resposta cancelada.');
+  if (d.needsSetup) bus.emit('need-setup');
+}
+
+/** Falha ao iniciar o pedido: desfaz o que foi mostrado antes de a IA começar. */
+async function abortStart(e: unknown, restoreText?: string): Promise<void> {
+  live = null;
+  toast((e as Error).message, 'bad', 7000);
+  if (restoreText !== undefined && input.value === '') {
+    input.value = restoreText;
+    autosize();
+  }
+  try {
+    await reloadMessages();
+  } catch {
+    /* mantém o que está na tela */
+  }
+  renderThread();
+  updateComposer();
+}
+
+async function send(raw: string): Promise<void> {
+  const text = raw.trim();
+  if (!text || live) return;
+  let id = state.currentId;
+  try {
+    if (id === null) {
+      id = await api<number>('conv:create');
+      state.currentId = id;
+      messages = [];
+    }
+    lastError = null;
+    const now = Date.now();
+    // A mensagem aparece na hora; o banco guarda a versão definitiva.
+    messages = [...messages, { id: -now, role: 'user', content: text, model: null, created_at: now, finish: null }];
+    live = newLive(id, false, '');
+    input.value = '';
+    autosize();
+    stick = true;
+    renderThread();
+    scrollToBottom(true);
+    updateComposer();
+    bus.emit('conversation-changed');
+    await api('chat:send', { conversationId: id, text, mode: 'new' });
+    void refreshConversations().catch(() => undefined);
+  } catch (e) {
+    await abortStart(e, text);
+  }
+}
+
+async function continueReply(): Promise<void> {
+  const id = state.currentId;
+  const last = messages[messages.length - 1];
+  if (live || id === null || !last || last.role !== 'assistant') return;
+  try {
+    lastError = null;
+    live = newLive(id, true, last.content);
+    stick = true;
+    renderThread();
+    scrollToBottom(true);
+    updateComposer();
+    await api('chat:send', { conversationId: id, mode: 'continue' });
+  } catch (e) {
+    await abortStart(e);
+  }
+}
+
+async function retry(): Promise<void> {
+  const id = state.currentId;
+  if (live || id === null) return;
+  try {
+    lastError = null;
+    live = newLive(id, false, '');
+    stick = true;
+    renderThread();
+    scrollToBottom(true);
+    updateComposer();
+    await api('chat:retry', id);
+  } catch (e) {
+    await abortStart(e);
+  }
+}
+
+async function stop(): Promise<void> {
+  const l = live;
+  if (!l) return;
+  sendBtn.disabled = true;
+  try {
+    await api('chat:cancel', l.conversationId);
+  } catch (e) {
+    toast((e as Error).message, 'bad');
+  }
+  // Se o aviso de término não chegar (não deveria acontecer), libera a tela mesmo assim.
+  setTimeout(() => {
+    if (live === l) void onDone({ conversationId: l.conversationId, cancelled: true });
+  }, 10_000);
 }
