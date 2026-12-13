@@ -1,7 +1,7 @@
 {
   "name": "forge-ide",
   "productName": "Forge AI",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Assistente de programação com IA local: conversa em português e escreve o código completo, sem chave de API",
   "main": "dist/main/main.js",
   "author": {

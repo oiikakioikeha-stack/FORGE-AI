@@ -12,10 +12,10 @@ Tecnologia: **Electron + TypeScript**, SQLite embutido (`node:sqlite`), IA local
 
 ## 1. Instalar e abrir
 
-1. Execute `ForgeAI-Setup-0.2.0.exe`, escolha a pasta (padrão: `%LOCALAPPDATA%\Programs\Forge AI`, não precisa de administrador) e conclua. Atalhos são criados no Menu Iniciar e na Área de Trabalho.
+1. Execute `ForgeAI-Setup-0.2.1.exe`, escolha a pasta (padrão: `%LOCALAPPDATA%\Programs\Forge AI`, não precisa de administrador) e conclua. Atalhos são criados no Menu Iniciar e na Área de Trabalho.
 2. O Windows SmartScreen pode avisar "O Windows protegeu o seu PC": o executável **não tem assinatura digital** (assinar exige um certificado pago). Clique em *Mais informações → Executar assim mesmo*.
 3. Na **primeira abertura** o Forge AI mostra a tela *Vamos instalar a IA no seu computador*. Escolha o modelo (já vem marcado o que combina com a memória do seu PC) e clique em **Instalar a IA**. Ele baixa duas coisas:
-   - o **motor** que executa a IA (`llama-server`, do projeto llama.cpp, pacote oficial publicado no GitHub);
+   - o **motor** que executa a IA (`llama-server`, do projeto llama.cpp, pacote oficial publicado no GitHub; desde o llama.cpp 1.0 a versão "oficial" não traz programas e só aponta, num arquivo `nightly-tag.txt`, para a build `bNNNN` que os contém, e o app segue esse apontamento);
    - o **modelo** (arquivo `.gguf`, do Hugging Face), conferido por SHA-256 e tamanho.
 4. Há barra de progresso com velocidade e tempo restante. Dá para **cancelar e retomar de onde parou** (os downloads continuam do ponto em que estavam). Depois de instalado, o Forge AI **funciona sem internet**.
 
@@ -75,13 +75,13 @@ Requisitos: Node.js 22 ou superior (usa `node:sqlite`), npm.
 
 ```bat
 npm install
-npm test              :: 173 testes automatizados (núcleo, IA local, blocos de código, banco)
+npm test              :: 187 testes automatizados (núcleo, IA local, blocos de código, banco)
 npm run typecheck
 npm start             :: compila e abre o app em modo de desenvolvimento
-npm run dist          :: gera release\ForgeAI-Setup-0.2.0.exe e a versão portátil (electron-builder)
+npm run dist          :: gera release\ForgeAI-Setup-0.2.1.exe e a versão portátil (electron-builder)
 ```
 
-Teste ponta a ponta (abre o app de verdade e percorre 15 passos: instalação com progresso/cancelar/retomar, conversa, copiar/salvar/.zip, continuar, parar, reabrir, configurações, falhas). Em Linux precisa de `xvfb`:
+Teste ponta a ponta (abre o app de verdade e percorre 16 passos: instalação com progresso/cancelar/retomar, conversa, copiar/salvar/.zip, continuar, parar, reabrir, configurações, falhas). Em Linux precisa de `xvfb`:
 
 ```bash
 xvfb-run -a npm run e2e        # no Windows: npm run e2e. Capturas de tela em $E2E_OUT (padrão: pasta temporária)
@@ -92,11 +92,11 @@ Esse roteiro usa um **servidor de downloads falso** e um **`llama-server` falso*
 Em Linux/macOS o `electron-builder` precisa do **Wine** para gerar o instalador NSIS. Alternativa sem Wine, usada nesta entrega:
 
 ```bash
-npm run build && npx electron-builder --win --x64 --dir --config.directories.output=release-0.2.0
+npm run build && npx electron-builder --win --x64 --dir --config.directories.output=release-0.2.1
 # instalador NSIS direto (makensis baixado pelo electron-builder em ~/.cache/electron-builder/nsis-*):
-NSISDIR=<pasta nsis> $NSISDIR/linux/makensis -DVERSION=0.2.0 -DAPPDIR=$PWD/release-0.2.0/win-unpacked \
-  -DOUTFILE=$PWD/release-0.2.0/ForgeAI-Setup-0.2.0.exe -DICON=$PWD/build/icon.ico \
-  -DSIZE_KB=$(du -sk release-0.2.0/win-unpacked | cut -f1) build/installer.nsi
+NSISDIR=<pasta nsis> $NSISDIR/linux/makensis -DVERSION=0.2.1 -DAPPDIR=$PWD/release-0.2.1/win-unpacked \
+  -DOUTFILE=$PWD/release-0.2.1/ForgeAI-Setup-0.2.1.exe -DICON=$PWD/build/icon.ico \
+  -DSIZE_KB=$(du -sk release-0.2.1/win-unpacked | cut -f1) build/installer.nsi
 ```
 
 Variáveis de ambiente só para desenvolvimento e testes: `FORGE_USER_DATA`, `FORGE_ENGINE_DIR`, `FORGE_LLAMA_RELEASE_URL`, `FORGE_HF_BASE`, `FORGE_RAM_GB`.
@@ -126,7 +126,7 @@ build/                ícone e script do instalador
 ## 8. Limitações conhecidas (leia)
 
 - **Nada disto foi executado em um Windows real.** O instalador e o `.exe` foram gerados em Linux; o mesmo código do pacote foi testado rodando em Electron/Linux. O instalador NSIS compila sem erros, mas instalar, atualizar e desinstalar no Windows **ainda precisa ser verificado por você**.
-- **O download real da IA não foi testado.** O app procura o pacote do motor na lista de versões do llama.cpp e o modelo no Hugging Face, e escolhe os arquivos pelos nomes. No ambiente onde foi construído esses sites eram inacessíveis, então tudo foi testado contra servidores simulados. Se os nomes dos pacotes ou os parâmetros do `llama-server` mudaram, a instalação ou a inicialização pode falhar: o app mostra a causa e os detalhes técnicos, e dá para usar *Usar um arquivo .gguf meu* e *Reinstalar o motor*.
+- **O download real da IA não foi testado.** O app procura o pacote do motor nas versões do llama.cpp e o modelo no Hugging Face, e escolhe os arquivos pelos nomes. No ambiente onde foi construído esses sites eram inacessíveis, então tudo foi testado contra servidores simulados. A **0.2.0 falhou exatamente aqui** no primeiro teste real (o llama.cpp 1.x mudou a forma de publicar o motor e os servidores simulados daquela versão ainda imitavam o formato antigo). A **0.2.1** segue o formato novo, descrito em páginas públicas e reproduzido nos testes, mas isso **continua sem prova contra o GitHub e o Hugging Face de verdade**. Se os nomes dos pacotes ou os parâmetros do `llama-server` mudarem de novo, a instalação ou a inicialização pode falhar: o app mostra uma frase curta e, em *Detalhes técnicos*, um relatório do que foi consultado (com botão *Copiar detalhes*), e dá para usar *Usar um arquivo .gguf meu* e *Reinstalar o motor*.
 - **Qualidade e velocidade dos modelos reais não foram medidas.** Ver a seção 3.
 - O motor do llama.cpp para Windows pode exigir o **Microsoft Visual C++ Redistributable (x64)** e, para a placa de vídeo, um driver com **Vulkan** atualizado; processadores muito antigos (sem AVX2) podem não conseguir iniciar. O app reconhece esses casos quando o Windows informa o erro e sugere o que fazer, mas isso também não foi testado em Windows.
 - Os adaptadores do **modo online** (Anthropic, OpenAI, Gemini, Ollama) foram testados só contra servidores simulados que imitam o formato documentado de cada API, nunca contra os serviços reais. Os IDs de modelo pré-cadastrados podem ficar desatualizados; edite-os nas configurações.

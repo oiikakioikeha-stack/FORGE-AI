@@ -4,7 +4,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { MODELS, customEntry } from '../src/core/catalog';
-import { EngineManager, InstallProgress } from '../src/core/engine';
+import { EngineLookupError, EngineManager, InstallProgress } from '../src/core/engine';
 import { LlamaServer, LlamaStartError } from '../src/core/server';
 import { LocalAI, LocalNotReadyError, LocalStatus } from '../src/core/localai';
 import { OpenAIProvider } from '../src/core/providers/openai';
@@ -201,6 +201,185 @@ describe('EngineManager (contra a "internet" falsa)', () => {
     const e = new EngineManager(newDir(), { releaseUrl: old.releaseUrl, hfBase: old.hfBase, platform: 'linux', arch: 'x64' });
     await e.installRuntime('cpu', () => undefined);
     expect(e.runtimeExe('cpu')).not.toBeNull();
+  });
+
+  // Desde o llama.cpp 1.0 a versão "oficial" (vX.Y.Z, a que a API devolve em /releases/latest) NÃO traz programas:
+  // só um nightly-tag.txt que diz qual build bNNNN contém os pacotes. Era isto que quebrava a instalação no Windows
+  // ("A versão v1.1.1 do llama.cpp não traz um pacote .zip para win32/x64").
+  describe('versões do llama.cpp no formato 1.x (a oficial só aponta para a build com os programas)', () => {
+    const winZip = (extra: string) => createZip([{ name: 'llama-server.exe', data: FAKE }, { name: 'ggml.dll', data: extra }]);
+    const pkg = (tag: string): Record<string, Buffer> => ({
+      [`llama-${tag}-bin-win-cpu-x64.zip`]: winZip(tag),
+      [`llama-${tag}-bin-win-vulkan-x64.zip`]: winZip(tag + 'v'),
+      [`llama-${tag}-bin-win-cuda-12.4-x64.zip`]: winZip('cuda'),
+      'cudart-llama-bin-win-cuda-12.4-x64.zip': winZip('rt'),
+      [`llama-${tag}-bin-ubuntu-x64.tar.gz`]: Buffer.from('x'),
+    });
+    const pointer = (tag: string): Record<string, Buffer> => ({ 'nightly-tag.txt': Buffer.from(tag + '\n') });
+    type Web = Awaited<ReturnType<typeof startMockWeb>>;
+    const open = async (opt: Parameters<typeof startMockWeb>[0]) => {
+      const w = await startMockWeb(opt);
+      cleanup.push(() => w.close());
+      return w;
+    };
+    const engineFor = (w: Web) => new EngineManager(newDir(), { releaseUrl: w.releaseUrl, hfBase: w.hfBase, platform: 'win32', arch: 'x64' });
+    const paths = (w: Web) => w.log.map((r: { path: string }) => r.path.split('?')[0]);
+
+    it('segue o nightly-tag.txt até a build certa e não pega a build de desenvolvimento mais nova', async () => {
+      const w = await open({
+        releases: [
+          { tag: 'b12675', prerelease: true, assets: pkg('b12675') },
+          { tag: 'v1.1.1', assets: pointer('b12359') },
+          { tag: 'b12359', prerelease: true, assets: pkg('b12359') },
+        ],
+      });
+      const e = engineFor(w);
+      const info = await e.installRuntime('gpu', () => undefined);
+      expect(info).toMatchObject({ tag: 'b12359', asset: 'llama-b12359-bin-win-vulkan-x64.zip' });
+      expect(e.runtimeExe('gpu')).toMatch(/llama-server\.exe$/);
+      const p = paths(w);
+      expect(p.slice(0, 3)).toEqual(['/repo/releases/latest', '/dl/v1.1.1/nightly-tag.txt', '/repo/releases/tags/b12359']);
+      expect(p).toContain('/dl/b12359/llama-b12359-bin-win-vulkan-x64.zip');
+      expect(p.some((x) => x.includes('b12675'))).toBe(false);
+      expect(p).not.toContain('/repo/releases'); // nem precisou varrer a lista
+    });
+
+    it('o motor só-processador também sai da build apontada', async () => {
+      const w = await open({ releases: [{ tag: 'v1.1.1', assets: pointer('b12359') }, { tag: 'b12359', assets: pkg('b12359') }] });
+      const e = engineFor(w);
+      expect((await e.installRuntime('cpu', () => undefined)).asset).toBe('llama-b12359-bin-win-cpu-x64.zip');
+    });
+
+    it('plano B: sem nightly-tag.txt, procura nas versões recentes a primeira que tem pacote para este sistema', async () => {
+      const w = await open({
+        releases: [
+          { tag: 'b12675', prerelease: true, assets: pkg('b12675') },
+          { tag: 'v1.2.0', assets: { 'LEIAME.txt': Buffer.from('oi') } },
+          { tag: 'b12359', assets: pkg('b12359') },
+        ],
+      });
+      const info = await engineFor(w).installRuntime('cpu', () => undefined);
+      expect(info.tag).toBe('b12675');
+      expect(paths(w)).toContain('/repo/releases');
+    });
+
+    it('plano B também quando o nightly-tag.txt aponta para uma build que não existe mais', async () => {
+      const w = await open({ releases: [{ tag: 'v1.1.1', assets: pointer('b99999') }, { tag: 'b12359', assets: pkg('b12359') }] });
+      const info = await engineFor(w).installRuntime('cpu', () => undefined);
+      expect(info.tag).toBe('b12359');
+      expect(paths(w)).toContain('/repo/releases/tags/b99999');
+    });
+
+    it('ignora um nightly-tag.txt estranho (não vira caminho de URL) e usa o plano B', async () => {
+      for (const evil of ['../../../etc/passwd', 'b1 && rm -rf /', 'x'.repeat(5000), 'http://evil.example/b1']) {
+        const w = await open({ releases: [{ tag: 'v1.1.1', assets: { 'nightly-tag.txt': Buffer.from(evil) } }, { tag: 'b12359', assets: pkg('b12359') }] });
+        const info = await engineFor(w).installRuntime('cpu', () => undefined);
+        expect(info.tag).toBe('b12359');
+        expect(paths(w).filter((x) => x.includes('/tags/'))).toEqual([]);
+      }
+    });
+
+    it('a API corta a lista de arquivos dentro da versão: busca a lista completa quando a build tem muitos arquivos', async () => {
+      const many: Record<string, Buffer> = {};
+      for (let i = 0; i < 34; i++) many[`a-extra-${String(i).padStart(2, '0')}.zip`] = Buffer.from('x'); // vêm antes e ocupam a lista cortada
+      Object.assign(many, pkg('b12359'));
+      const w = await open({ releases: [{ tag: 'v1.1.1', assets: pointer('b12359') }, { tag: 'b12359', assets: many }], embedLimit: 30 });
+      const info = await engineFor(w).installRuntime('cpu', () => undefined);
+      expect(info).toMatchObject({ tag: 'b12359', asset: 'llama-b12359-bin-win-cpu-x64.zip' });
+      expect(paths(w).some((x) => /\/repo\/releases\/\d+\/assets/.test(x))).toBe(true);
+    });
+
+    it('não pede a lista completa à toa quando o pacote já está na lista da versão', async () => {
+      const w = await open({ releases: [{ tag: 'v1.1.1', assets: pointer('b12359') }, { tag: 'b12359', assets: pkg('b12359') }] });
+      await engineFor(w).installRuntime('cpu', () => undefined);
+      expect(paths(w).some((x) => /\/assets/.test(x))).toBe(false);
+    });
+
+    it('versão oficial que já traz os programas (formato antigo) continua funcionando sem consultas extras', async () => {
+      const w = await open({ releases: [{ tag: 'v0.9.0', assets: pkg('b11111') }] });
+      const info = await engineFor(w).installRuntime('cpu', () => undefined);
+      expect(info).toMatchObject({ tag: 'v0.9.0', asset: 'llama-b11111-bin-win-cpu-x64.zip' });
+      expect(paths(w).some((x) => x.includes('/tags/') || x === '/repo/releases')).toBe(false);
+    });
+
+    it('se nenhuma versão serve: mensagem curta para a tela e um relatório do que foi olhado (sem "tentar mais tarde" à toa)', async () => {
+      const w = await open({ releases: [{ tag: 'v1.1.1', assets: pointer('b12359') }, { tag: 'b12359', assets: { 'llama-b12359-bin-macos-arm64.zip': Buffer.from('x') } }] });
+      const err = (await engineFor(w).installRuntime('cpu', () => undefined).catch((e: Error) => e)) as EngineLookupError;
+      expect(err).toBeInstanceOf(EngineLookupError);
+      expect(err.message).toMatch(/win32\/x64/);
+      expect(err.message).toMatch(/Copiar detalhes/);
+      expect(err.message).not.toMatch(/mais tarde/);
+      expect(err.message.length).toBeLessThan(400);
+      expect(err.message).not.toMatch(/nightly-tag|\.zip|\|/); // nada de detalhe técnico na frase da tela
+      // O relatório mostra o que cada versão publicou: é isso que permite descobrir como o formato mudou.
+      expect(err.report).toMatch(/win32\/x64/);
+      expect(err.report).toMatch(/Versão mais recente \(v1\.1\.1\): 1 arquivo\(s\): nightly-tag\.txt/);
+      expect(err.report).toMatch(/nightly-tag\.txt de v1\.1\.1 aponta para b12359/);
+      expect(err.report).toMatch(/Build b12359: 1 arquivo\(s\): llama-b12359-bin-macos-arm64\.zip/);
+      expect(err.report).toMatch(/Lista de versões recentes/);
+    });
+
+    it('limite de consultas do GitHub (HTTP 403): explica e pede para tentar de novo em alguns minutos', async () => {
+      const w = await open({
+        releases: [{ tag: 'v1.1.1', assets: pointer('b12359') }, { tag: 'b12359', assets: pkg('b12359') }],
+        httpErrors: { '/repo/releases/tags/b12359': 403, '/repo/releases': 403 },
+      });
+      const err = (await engineFor(w).installRuntime('cpu', () => undefined).catch((e: Error) => e)) as EngineLookupError;
+      expect(err).toBeInstanceOf(EngineLookupError);
+      expect(err.message).toMatch(/O GitHub respondeu HTTP 403/);
+      expect(err.message).toMatch(/alguns minutos/);
+      expect(err.message).not.toMatch(/Não consegui conectar a o/);
+      expect(err.report).toMatch(/v1\.1\.1/);
+      expect(err.report).toMatch(/HTTP 403/);
+    });
+
+    it('sem internet: a frase é a de sempre ("Não consegui conectar ao GitHub…"), sem erro de português', async () => {
+      const w = await open({ releases: [{ tag: 'v1.1.1', assets: pointer('b12359') }] });
+      const e = new EngineManager(newDir(), { releaseUrl: w.releaseUrl.replace(/:\d+\//, ':1/'), hfBase: w.hfBase, platform: 'win32', arch: 'x64' });
+      const err = (await e.installRuntime('cpu', () => undefined).catch((x: Error) => x)) as Error;
+      expect(err.message).toMatch(/Não consegui conectar ao GitHub/);
+      expect(err.message).toMatch(/internet, firewall ou antivírus/);
+    });
+
+    it('na tela de instalação: frase curta em "detail" e o relatório completo em "technical"', async () => {
+      const w = await open({ releases: [{ tag: 'v1.1.1', assets: pointer('b12359') }, { tag: 'b12359', assets: { 'llama-b12359-bin-macos-arm64.zip': Buffer.from('x') } }], models: modelFiles });
+      const { ai } = mkAI({ engine: engineFor(w), platform: 'win32' });
+      expect(await ai.install(M1)).toBe(false);
+      const st = ai.status();
+      expect(st.phase).toBe('error');
+      expect(st.detail).toMatch(/Copiar detalhes/);
+      expect(st.detail!.length).toBeLessThan(400);
+      expect(st.detail).not.toMatch(/nightly-tag|\|/);
+      expect(st.technical).toMatch(/Versão mais recente \(v1\.1\.1\)/);
+      expect(st.technical).toMatch(/llama-b12359-bin-macos-arm64\.zip/);
+      expect(st.technical).toContain(st.detail!); // a pilha (que repete a frase) também segue junto
+    });
+
+    it('cancelar durante a busca da versão cancela de verdade (sem tentar o plano B)', async () => {
+      const w = await open({ releases: [{ tag: 'v1.1.1', assets: pointer('b12359') }, { tag: 'b12359', assets: pkg('b12359') }] });
+      const ctl = new AbortController();
+      ctl.abort();
+      const err = (await engineFor(w).installRuntime('cpu', () => undefined, ctl.signal).catch((e: Error) => e)) as Error;
+      expect(err).toBeInstanceOf(Error);
+      expect(paths(w)).toEqual([]);
+    });
+
+    it('instalação completa (motor + modelo) e IA pronta com a versão no formato novo', async () => {
+      const w = await open({
+        releases: [
+          { tag: 'v1.1.1', assets: pointer('b12359') },
+          { tag: 'b12359', assets: { 'llama-b12359-bin-ubuntu-x64.zip': assets['llama-b9999-bin-ubuntu-x64.zip'] } },
+        ],
+        models: modelFiles,
+      });
+      const engine = new EngineManager(newDir(), { releaseUrl: w.releaseUrl, hfBase: w.hfBase, platform: 'linux', arch: 'x64' });
+      const { ai } = mkAI({ engine });
+      expect(await ai.install(M1)).toBe(true);
+      expect(ai.status().phase).toBe('installed');
+      await ai.start();
+      expect(ai.status().phase).toBe('ready');
+      expect((await chat(ai, 'oi')).text).toMatch(/Recebi/);
+    });
   });
 });
 

@@ -25,21 +25,54 @@ export interface ReleaseAsset {
 export interface ReleaseInfo {
   tag: string;
   assets: ReleaseAsset[];
+  /** Número da versão na API do GitHub (serve para pedir a lista completa de arquivos). */
+  id?: number;
+}
+
+function parseAsset(a: unknown): ReleaseAsset | null {
+  const x = a as Record<string, unknown> | null;
+  if (!x || typeof x.name !== 'string' || typeof x.browser_download_url !== 'string') return null;
+  const digest = typeof x.digest === 'string' && /^sha256:[0-9a-f]{64}$/i.test(x.digest) ? x.digest.slice(7).toLowerCase() : undefined;
+  return { name: x.name, url: x.browser_download_url, size: typeof x.size === 'number' ? x.size : 0, sha256: digest };
 }
 
 export function parseRelease(json: unknown): ReleaseInfo {
-  const j = json as { tag_name?: unknown; assets?: unknown } | null;
+  const j = json as { tag_name?: unknown; assets?: unknown; id?: unknown } | null;
   if (!j || typeof j.tag_name !== 'string' || !Array.isArray(j.assets)) {
     throw new Error('Resposta inesperada ao consultar as versões do llama.cpp no GitHub.');
   }
-  const assets: ReleaseAsset[] = [];
-  for (const a of j.assets as Record<string, unknown>[]) {
-    if (!a || typeof a.name !== 'string' || typeof a.browser_download_url !== 'string') continue;
-    const digest = typeof a.digest === 'string' && /^sha256:[0-9a-f]{64}$/i.test(a.digest) ? a.digest.slice(7).toLowerCase() : undefined;
-    assets.push({ name: a.name, url: a.browser_download_url, size: typeof a.size === 'number' ? a.size : 0, sha256: digest });
-  }
-  return { tag: j.tag_name, assets };
+  const assets = (j.assets as unknown[]).map(parseAsset).filter((a): a is ReleaseAsset => a !== null);
+  return { tag: j.tag_name, assets, id: typeof j.id === 'number' ? j.id : undefined };
 }
+
+/** "https://api.github.com/repos/o/r/releases/latest" -> "https://api.github.com/repos/o/r/releases" (null se a URL for de outro tipo). */
+export function releasesApi(latestUrl: string): string | null {
+  const m = /^(.*\/releases)\/latest\/?$/.exec(latestUrl);
+  return m ? m[1] : null;
+}
+/** Etiqueta aceitável vinda de um arquivo de texto remoto (nunca vira caminho ou comando). */
+const SAFE_TAG = /^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$/;
+const GITHUB_HOSTS = /(^|\.)github\.com$|(^|\.)githubusercontent\.com$/i;
+
+/**
+ * Não deu para descobrir qual motor baixar. `message` é curta e vai para a tela;
+ * `report` diz o que foi consultado e vai em "Detalhes técnicos" (para quem for investigar).
+ */
+export class EngineLookupError extends Error {
+  constructor(message: string, readonly report: string) {
+    super(message);
+    this.name = 'EngineLookupError';
+  }
+}
+/** O relatório de um erro (o que foi consultado), se ele tiver um. */
+export function reportOf(e: unknown): string {
+  const r = (e as { report?: unknown } | null)?.report;
+  return typeof r === 'string' ? r : '';
+}
+/** "o GitHub" -> "ao GitHub" (para "Não consegui conectar ao GitHub"). */
+const toward = (who: string): string => (who.startsWith('o ') ? `ao ${who.slice(2)}` : `a ${who}`);
+/** "o GitHub" -> "O GitHub" (começo de frase). */
+const sentence = (who: string): string => who.charAt(0).toUpperCase() + who.slice(1);
 
 type Variant = 'vulkan' | 'cpu' | 'avx2' | 'avx' | 'avx512' | 'noavx' | 'openblas' | 'plain';
 function variantOf(name: string): Variant {
@@ -325,6 +358,7 @@ export class EngineManager {
 
   private async getJson(url: string, who: string, signal?: AbortSignal): Promise<unknown> {
     this.assertUrl(url);
+    if (signal?.aborted) throw new DownloadError('Cancelado.', 'aborted');
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), 30_000);
     const onAbort = () => ctl.abort();
@@ -335,16 +369,16 @@ export class EngineManager {
         res = await this.f(url, { headers: { accept: 'application/json', 'user-agent': 'ForgeAI' }, signal: ctl.signal });
       } catch (e) {
         if (signal?.aborted) throw new DownloadError('Cancelado.', 'aborted');
-        throw new Error(`Não consegui conectar a ${who} (${(e as Error).message}). Verifique sua internet, firewall ou antivírus.`);
+        throw new Error(`Não consegui conectar ${toward(who)} (${(e as Error).message}). Verifique sua internet, firewall ou antivírus.`);
       }
       if (!res.ok) {
         const hint = res.status === 403 || res.status === 429 ? ' Muitas consultas seguidas; tente de novo em alguns minutos.' : '';
-        throw new Error(`${who} respondeu HTTP ${res.status}.${hint}`);
+        throw new Error(`${sentence(who)} respondeu HTTP ${res.status}.${hint}`);
       }
       try {
         return await res.json();
       } catch {
-        throw new Error(`${who} devolveu uma resposta ilegível.`);
+        throw new Error(`${sentence(who)} devolveu uma resposta ilegível.`);
       }
     } finally {
       clearTimeout(timer);
@@ -352,7 +386,163 @@ export class EngineManager {
     }
   }
 
+  /** Baixa um arquivo de texto pequeno (no máximo `maxBytes`). */
+  private async getText(url: string, who: string, signal: AbortSignal | undefined, maxBytes: number, hosts?: RegExp): Promise<string> {
+    this.assertUrl(url, hosts);
+    if (signal?.aborted) throw new DownloadError('Cancelado.', 'aborted');
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 30_000);
+    const onAbort = () => ctl.abort();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    try {
+      let res: Response;
+      try {
+        res = await this.f(url, { headers: { 'user-agent': 'ForgeAI' }, signal: ctl.signal });
+      } catch (e) {
+        if (signal?.aborted) throw new DownloadError('Cancelado.', 'aborted');
+        throw new Error(`Não consegui conectar ${toward(who)} (${(e as Error).message}). Verifique sua internet, firewall ou antivírus.`);
+      }
+      if (!res.ok) throw new Error(`${sentence(who)} respondeu HTTP ${res.status}.`);
+      const chunks: Buffer[] = [];
+      let total = 0;
+      const reader = res.body?.getReader();
+      if (!reader) return '';
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.length;
+        if (total > maxBytes) {
+          void reader.cancel().catch(() => undefined);
+          throw new Error(`${sentence(who)} devolveu um arquivo maior que o esperado.`);
+        }
+        chunks.push(Buffer.from(value));
+      }
+      return Buffer.concat(chunks).toString('utf8');
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
   // ---- instalação ---------------------------------------------------------------------------
+  /**
+   * Descobre qual pacote do llama.cpp baixar.
+   * Desde a versão 1.0 do llama.cpp, a versão "oficial" (vX.Y.Z, a que /releases/latest devolve) NÃO traz programas:
+   * só um nightly-tag.txt que diz qual build (bNNNN) contém os pacotes. Por isso, em ordem:
+   *   1. a versão mais recente, se ela mesma tiver o pacote (formato antigo);
+   *   2. a build apontada pelo nightly-tag.txt (a que a equipe do llama.cpp validou para aquela versão);
+   *   3. a primeira, entre as versões recentes, que tenha um pacote para este sistema.
+   */
+  private async findRuntimePackage(kind: RuntimeKind, signal?: AbortSignal): Promise<{ tag: string; asset: ReleaseAsset }> {
+    const who = 'o GitHub';
+    const sys = { platform: this.platform, arch: this.arch, kind };
+    const cancelled = (e: unknown) => e instanceof DownloadError && e.code === 'aborted';
+    const notes: string[] = [];
+    let netFailed = false;
+    let firstNetError = '';
+    const failedNet = (e: unknown, what: string) => {
+      netFailed = true;
+      if (!firstNetError) firstNetError = (e as Error).message;
+      notes.push(`${what}: ${(e as Error).message}`);
+    };
+    // Nomes dos arquivos que a versão publicou: se o formato mudar de novo, é isso que mostra como.
+    const listing = (rel: ReleaseInfo): string => {
+      const names = rel.assets.map((a) => a.name);
+      if (!names.length) return 'sem arquivos';
+      return `${names.length} arquivo(s): ${names.slice(0, 25).join(', ')}${names.length > 25 ? `, … (mais ${names.length - 25})` : ''}`;
+    };
+    const best = (rel: ReleaseInfo): { tag: string; asset: ReleaseAsset } | null => {
+      const asset = rankRuntimeAssets(rel.assets, sys)[0];
+      return asset ? { tag: rel.tag, asset } : null;
+    };
+    const api = releasesApi(this.releaseUrl);
+    // A lista de arquivos que vem dentro da versão pode vir cortada (a API só inclui os primeiros); a lista completa é paginada.
+    // Só vale pedir quando a versão tem muitos arquivos e nenhum serve.
+    const bestExpanded = async (rel: ReleaseInfo): Promise<{ tag: string; asset: ReleaseAsset } | null> => {
+      const hit = best(rel);
+      if (hit || !api || rel.id === undefined || rel.assets.length < 20) return hit;
+      const all: ReleaseAsset[] = [];
+      try {
+        for (let page = 1; page <= 5; page++) {
+          const part = await this.getJson(`${api}/${rel.id}/assets?per_page=100&page=${page}`, who, signal);
+          if (!Array.isArray(part)) break;
+          for (const a of part) {
+            const asset = parseAsset(a);
+            if (asset) all.push(asset);
+          }
+          if (part.length < 100) break;
+        }
+      } catch (e) {
+        if (cancelled(e)) throw e;
+        return null; // sem a lista completa, segue para o próximo plano
+      }
+      return best({ ...rel, assets: all });
+    };
+
+    const latest = parseRelease(await this.getJson(this.releaseUrl, who, signal));
+    const direct = await bestExpanded(latest);
+    if (direct) return direct;
+
+    const pointer = latest.assets.find((a) => a.name === 'nightly-tag.txt');
+    notes.push(`Versão mais recente (${latest.tag}): ${listing(latest)}`);
+
+    const seen = new Set<string>([latest.tag]);
+    if (api) {
+      if (pointer) {
+        try {
+          const text = (await this.getText(pointer.url, who, signal, 200, GITHUB_HOSTS)).trim();
+          if (!SAFE_TAG.test(text)) {
+            notes.push(`O nightly-tag.txt de ${latest.tag} tem um conteúdo inesperado: ${JSON.stringify(text.slice(0, 60))}`);
+          } else {
+            seen.add(text);
+            notes.push(`O nightly-tag.txt de ${latest.tag} aponta para ${text}`);
+            const rel = parseRelease(await this.getJson(`${api}/tags/${encodeURIComponent(text)}`, who, signal));
+            const hit = await bestExpanded(rel);
+            if (hit) return hit;
+            notes.push(`Build ${text}: ${listing(rel)}`);
+          }
+        } catch (e) {
+          if (cancelled(e)) throw e;
+          failedNet(e, `Build apontada por ${latest.tag}`);
+        }
+      }
+      try {
+        const list = await this.getJson(`${api}?per_page=30`, who, signal);
+        const looked: string[] = [];
+        for (const item of Array.isArray(list) ? list : []) {
+          let rel: ReleaseInfo;
+          try {
+            rel = parseRelease(item);
+          } catch {
+            continue;
+          }
+          if (seen.has(rel.tag) || (item as { draft?: boolean }).draft === true) continue;
+          seen.add(rel.tag);
+          looked.push(rel.tag);
+          const hit = await bestExpanded(rel);
+          if (hit) return hit;
+        }
+        notes.push(
+          looked.length
+            ? `Lista de versões recentes: olhei ${looked.length} (${looked.slice(0, 12).join(', ')}${looked.length > 12 ? ', …' : ''}) e nenhuma tem pacote para ${this.platform}/${this.arch}`
+            : 'Lista de versões recentes: nada além do que já tinha sido olhado',
+        );
+      } catch (e) {
+        if (cancelled(e)) throw e;
+        failedNet(e, 'Lista de versões recentes');
+      }
+    }
+
+    const report = [`Sistema: ${this.platform}/${this.arch}; motor ${kind === 'gpu' ? 'com placa de vídeo' : 'só processador'}.`, ...notes].join('\n');
+    if (netFailed) {
+      throw new EngineLookupError(`Consultei o GitHub, mas não consegui descobrir qual motor de IA baixar. ${firstNetError}`, report);
+    }
+    throw new EngineLookupError(
+      `Não achei, nas versões recentes do llama.cpp, um motor de IA para ${this.platform}/${this.arch}. É provável que o llama.cpp tenha mudado a forma de publicar os arquivos e o Forge AI precise de uma atualização. Abra “Detalhes técnicos” abaixo, use “Copiar detalhes” e envie para quem mantém o app.`,
+      report,
+    );
+  }
+
   /** Instala o motor (se faltar) e o modelo. Pode ser cancelado e retomado depois. */
   async install(entry: ModelEntry, kind: RuntimeKind, onProgress: (p: InstallProgress) => void, signal?: AbortSignal): Promise<InstalledModel> {
     const needRuntime = !this.runtimeExe(kind);
@@ -364,13 +554,8 @@ export class EngineManager {
   async installRuntime(kind: RuntimeKind, onProgress: (p: InstallProgress) => void, signal?: AbortSignal): Promise<RuntimeInfo> {
     const base = { stage: 'runtime' as const, step: 1, steps: 1, speedBps: 0, etaSec: null };
     onProgress({ ...base, phase: 'lookup', label: 'Procurando a versão mais recente do motor de IA…', done: 0, total: 0 });
-    const rel = parseRelease(await this.getJson(this.releaseUrl, 'o GitHub (llama.cpp)', signal));
-    const ranked = rankRuntimeAssets(rel.assets, { platform: this.platform, arch: this.arch, kind });
-    if (!ranked.length) {
-      throw new Error(`A versão ${rel.tag} do llama.cpp não traz um pacote .zip para ${this.platform}/${this.arch}. Tente novamente mais tarde.`);
-    }
-    const asset = ranked[0];
-    this.assertUrl(asset.url, /(^|\.)github\.com$|(^|\.)githubusercontent\.com$/i);
+    const { tag, asset } = await this.findRuntimePackage(kind, signal);
+    this.assertUrl(asset.url, GITHUB_HOSTS);
 
     const zip = path.join(this.root, 'downloads', asset.name);
     const meter = new SpeedMeter();
@@ -387,7 +572,7 @@ export class EngineManager {
         onProgress({
           ...base,
           phase: p.phase,
-          label: p.phase === 'verify' ? 'Verificando o motor de IA…' : `Baixando o motor de IA (llama.cpp ${rel.tag})`,
+          label: p.phase === 'verify' ? 'Verificando o motor de IA…' : `Baixando o motor de IA (llama.cpp ${tag})`,
           done: p.done,
           total: p.total,
           speedBps: bps,
@@ -397,14 +582,14 @@ export class EngineManager {
     });
 
     onProgress({ ...base, phase: 'extract', label: 'Instalando o motor de IA…', done: 0, total: 0 });
-    const safeTag = rel.tag.replace(/[^\w.-]+/g, '_');
+    const safeTag = tag.replace(/[^\w.-]+/g, '_');
     const dir = path.join(this.root, `runtime-${kind}-${safeTag}`);
     if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true }); // sobra de uma extração interrompida
     extractZip(zip, dir);
     const exe = findExecutable(dir, this.platform === 'win32' ? ['llama-server.exe'] : ['llama-server']);
     if (!exe) throw new Error('O pacote baixado não contém o llama-server. Tente instalar novamente.');
     if (this.platform !== 'win32') fs.chmodSync(exe, 0o755);
-    const info: RuntimeInfo = { kind, tag: rel.tag, asset: asset.name, exe: path.relative(this.root, exe) };
+    const info: RuntimeInfo = { kind, tag, asset: asset.name, exe: path.relative(this.root, exe) };
     this.state.runtimes[kind] = info;
     this.save();
     try {

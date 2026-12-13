@@ -1,6 +1,6 @@
 import * as path from 'node:path';
 import { ModelEntry, contextFor } from './catalog';
-import { EngineManager, InstallProgress, RuntimeKind } from './engine';
+import { EngineManager, InstallProgress, RuntimeKind, reportOf } from './engine';
 import { replyBudget } from './history';
 import { ProviderConfig } from './providers/types';
 import { LlamaServer, LlamaStartError, abortError, diagnoseLog, explainExit, isAbort } from './server';
@@ -123,7 +123,7 @@ export class LocalAI {
           this.set({ phase: this.engine.activeModel() ? 'installed' : 'not-installed', detail: 'Instalação cancelada. O que já foi baixado será aproveitado na próxima vez.' });
         } else {
           // Com um modelo já instalado o chat continua usável; o motivo da falha segue em "detail".
-          this.set({ phase: this.engine.activeModel() ? 'installed' : 'error', detail: err.message, technical: err.stack });
+          this.set({ phase: this.engine.activeModel() ? 'installed' : 'error', detail: err.message, technical: [reportOf(err), err.stack].filter(Boolean).join('\n\n') });
         }
         return false;
       } finally {
@@ -193,9 +193,9 @@ export class LocalAI {
     const failures: string[] = [];
     const hints: string[] = [];
     let installError: string | null = null;
-    await this.ensureRuntime(signal, (msg) => {
-      installError = msg;
-      failures.push(`motor: ${msg}`);
+    await this.ensureRuntime(signal, (e) => {
+      installError = e.message;
+      failures.push(`motor: ${[e.message, reportOf(e)].filter(Boolean).join('\n')}`);
     });
     for (const a of this.ladder()) {
       if (signal.aborted) throw abortError();
@@ -208,7 +208,7 @@ export class LocalAI {
         } catch (e) {
           if (signal.aborted || wasCancelled(e)) throw abortError();
           installError = (e as Error).message;
-          failures.push(`${label(a)}: não foi possível instalar (${(e as Error).message})`);
+          failures.push(`${label(a)}: não foi possível instalar (${[(e as Error).message, reportOf(e)].filter(Boolean).join('\n')})`);
           continue;
         }
       }
@@ -251,7 +251,7 @@ export class LocalAI {
   }
 
   /** Garante que exista o motor certo para este computador (ex.: depois de "reinstalar o motor"). */
-  private async ensureRuntime(signal: AbortSignal, onError: (message: string) => void): Promise<void> {
+  private async ensureRuntime(signal: AbortSignal, onError: (e: Error) => void): Promise<void> {
     const want = this.installKind();
     const have = (k: RuntimeKind) => this.engine.runtimeExe(k) !== null;
     const missing = want === 'gpu' ? !have('gpu') : !have('cpu') && !have('gpu');
@@ -262,7 +262,7 @@ export class LocalAI {
       await this.engine.installRuntime(want, (p) => this.set({ phase: 'starting', detail, progress: p }), signal);
     } catch (e) {
       if (signal.aborted || wasCancelled(e)) throw abortError();
-      onError((e as Error).message);
+      onError(e as Error);
     }
   }
 

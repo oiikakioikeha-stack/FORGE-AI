@@ -16,6 +16,11 @@ const sha256 = (buf) => crypto.createHash('sha256').update(buf).digest('hex');
  * opt.interrupt      { [caminho]: bytes }  corta a conexão 1 vez após N bytes
  * opt.hangOnce       { [caminho]: bytes }  trava a conexão 1 vez após N bytes
  * opt.ignoreRange    true = responde sempre 200 com o arquivo todo
+ * opt.releases       [{ tag, prerelease?, assets: { [nome]: Buffer } }]  (mais nova primeiro) no formato real da API do GitHub:
+ *                    /repo/releases/latest = a 1ª que não é pré-lançamento, /repo/releases/tags/:tag, /repo/releases?per_page=N.
+ *                    Desde o llama.cpp 1.0 a versão "oficial" (v1.x) vem só com nightly-tag.txt e os programas ficam nas bNNNN.
+ * opt.embedLimit    máximo de arquivos dentro do objeto da versão (a API real corta a lista); o resto vem em /repo/releases/:id/assets
+ * opt.httpErrors     { [caminho]: status }  responde com esse erro HTTP (ex.: 403 de limite de consultas)
  */
 async function startMockWeb(opt = {}) {
   const log = [];
@@ -70,6 +75,54 @@ async function startMockWeb(opt = {}) {
     log.push({ path: url.pathname + url.search, range: req.headers.range || null, ua: req.headers['user-agent'] || null });
     const p = url.pathname;
 
+    if (opt.httpErrors && opt.httpErrors[p]) return void res.writeHead(opt.httpErrors[p], { 'content-type': 'application/json' }).end('{"message":"erro simulado"}');
+
+    if (opt.releases) {
+      const assetsOf = (r) =>
+        Object.keys(r.assets).map((name) => ({
+          name,
+          size: r.assets[name].length,
+          browser_download_url: `${base}/dl/${encodeURIComponent(r.tag)}/${encodeURIComponent(name)}`,
+          ...(opt.digests === false ? {} : { digest: 'sha256:' + sha256(r.assets[name]) }),
+        }));
+      const asJson = (r) => ({
+        id: 1000 + opt.releases.indexOf(r),
+        tag_name: r.tag,
+        prerelease: !!r.prerelease,
+        draft: false,
+        assets: assetsOf(r).slice(0, opt.embedLimit || Infinity),
+      });
+      const listAssets = /^\/repo\/releases\/(\d+)\/assets$/.exec(p);
+      if (listAssets) {
+        const r = opt.releases[Number(listAssets[1]) - 1000];
+        if (!r) return void res.writeHead(404, { 'content-type': 'application/json' }).end('{"message":"Not Found"}');
+        const per = Math.min(100, Math.max(1, Number(url.searchParams.get('per_page')) || 30));
+        const page = Math.max(1, Number(url.searchParams.get('page')) || 1);
+        return void res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(assetsOf(r).slice((page - 1) * per, page * per)));
+      }
+      const json = (code, body) => void res.writeHead(code, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+      if (p === '/repo/releases/latest') {
+        const r = opt.releases.find((x) => !x.prerelease);
+        return r ? json(200, asJson(r)) : json(404, { message: 'Not Found' });
+      }
+      const byTag = /^\/repo\/releases\/tags\/(.+)$/.exec(p);
+      if (byTag) {
+        const r = opt.releases.find((x) => x.tag === decodeURIComponent(byTag[1]));
+        return r ? json(200, asJson(r)) : json(404, { message: 'Not Found' });
+      }
+      if (p === '/repo/releases') {
+        const n = Math.max(1, Number(url.searchParams.get('per_page')) || 30);
+        return json(200, opt.releases.slice(0, n).map(asJson));
+      }
+      const dl = /^\/dl\/([^/]+)\/(.+)$/.exec(p);
+      if (dl) {
+        const r = opt.releases.find((x) => x.tag === decodeURIComponent(dl[1]));
+        const buf = r && r.assets[decodeURIComponent(dl[2])];
+        if (!buf) return void res.writeHead(404).end();
+        return serve(req, res, buf, decodeURIComponent(dl[2]));
+      }
+    }
+
     if (p === '/release') {
       const names = Object.keys(opt.assets || {});
       const body = {
@@ -123,7 +176,7 @@ async function startMockWeb(opt = {}) {
   base = `http://127.0.0.1:${server.address().port}`;
   return {
     base,
-    releaseUrl: `${base}/release`,
+    releaseUrl: opt.releases ? `${base}/repo/releases/latest` : `${base}/release`,
     hfBase: base,
     log,
     close: () => new Promise((r) => { server.closeAllConnections?.(); server.close(() => r()); }),

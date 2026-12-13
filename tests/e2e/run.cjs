@@ -129,8 +129,44 @@ const quit = async () => {
   const models = {};
   for (const m of MODELS) models[m.repo] = { [`${m.repo.split('/')[1].replace(/-GGUF$/i, '').toLowerCase()}-q4_k_m.gguf`]: gguf(6) };
   const assets = { 'llama-b9999-bin-ubuntu-x64.zip': createZip([{ name: 'build/bin/llama-server', data: FAKE }, { name: 'build/bin/libfake.so', data: 'x' }]) };
-  web = await startMockWeb({ assets, models, throttleBps: 1_500_000 });
+  // Formato do llama.cpp 1.x: a versão "oficial" (a que /releases/latest devolve) não traz programas, só um nightly-tag.txt
+  // que aponta para a build (bNNNN) onde eles estão. Foi isso que quebrou a instalação 0.2.0 no Windows.
+  const releases = [
+    { tag: 'v1.1.1', assets: { 'nightly-tag.txt': Buffer.from('b9999\n') } },
+    { tag: 'b9999', prerelease: true, assets },
+  ];
+  web = await startMockWeb({ releases, models, throttleBps: 1_500_000 });
   console.log(`capturas em: ${OUT}\ndados do teste em: ${WORK}\n`);
+
+  // ===== o motor não é encontrado (o caso que quebrou a 0.2.0 no Windows) =====
+  // A versão "oficial" só aponta para uma build que não tem pacote para este sistema.
+  const noEngine = await startMockWeb({
+    releases: [
+      { tag: 'v1.1.1', assets: { 'nightly-tag.txt': Buffer.from('b1234\n') } },
+      { tag: 'b1234', prerelease: true, assets: { 'llama-b1234-bin-macos-arm64.zip': Buffer.from('x') } },
+    ],
+    models,
+  });
+  await launch({ FORGE_LLAMA_RELEASE_URL: noEngine.releaseUrl });
+  await step('0. se o motor não for encontrado: frase curta na tela e o relatório em "Detalhes técnicos"', async () => {
+    await page.getByRole('heading', { name: 'Vamos instalar a IA no seu computador' }).waitFor({ timeout: 20000 });
+    await page.getByRole('button', { name: /Instalar a IA/ }).click();
+    const box = page.locator('.setup .notice.bad');
+    await box.waitFor({ timeout: 20000 });
+    eq(await box.locator('b').first().innerText(), 'A instalação não terminou');
+    const msg = await box.locator('p').first().innerText();
+    ok(msg.length < 400, `frase longa demais (${msg.length} caracteres): ${msg}`);
+    ok(/linux\/x64/.test(msg) && /Copiar detalhes/.test(msg), `frase da tela: ${msg}`);
+    ok(!/mais tarde|nightly-tag|\|/.test(msg), `frase com detalhe técnico: ${msg}`);
+    await box.locator('summary').click();
+    const tech = await box.locator('pre').innerText();
+    ok(/Versão mais recente \(v1\.1\.1\)/.test(tech) && /aponta para b1234/.test(tech) && /llama-b1234-bin-macos-arm64\.zip/.test(tech), `relatório: ${tech}`);
+    ok(await box.getByRole('button', { name: /Copiar detalhes/ }).isVisible(), 'botão para copiar os detalhes');
+    await shot('00-motor-nao-encontrado');
+    ok(await page.getByRole('button', { name: /Instalar a IA/ }).isEnabled(), 'dá para tentar de novo');
+  });
+  await quit();
+  await noEngine.close();
 
   await launch();
 
@@ -162,6 +198,9 @@ const quit = async () => {
     await page.getByRole('button', { name: /Instalar a IA/ }).click();
     await page.waitForSelector('#view-chat.active', { timeout: 90000 });
     ok(web.log.some((e) => e.range && /\/cdn\//.test(e.path)), 'o download do modelo foi retomado com Range');
+    const hit = (p) => web.log.some((e) => e.path.split('?')[0] === p);
+    ok(hit('/repo/releases/latest') && hit('/dl/v1.1.1/nightly-tag.txt') && hit('/repo/releases/tags/b9999'), 'o motor foi buscado pelo nightly-tag.txt até a build com os programas');
+    ok(hit('/dl/b9999/llama-b9999-bin-ubuntu-x64.zip'), 'o pacote do motor veio da build apontada');
   });
 
   await step('3. IA pronta e tela de conversa vazia com exemplos', async () => {
